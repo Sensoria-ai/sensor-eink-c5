@@ -188,6 +188,8 @@ char* mac_string;
 #define AUTH_HEADER_MAX_LEN 64
 // Default retry interval (minutes) when the backend does not supply sleep_minutes
 #define CLAIM_RETRY_MINUTES 10
+// Wait window (seconds) after showing the Claim screen so SCD40 calibration can be triggered before deep sleep
+#define CLAIM_CALIB_WAIT_SECONDS 40
 char res_friendly_id[FRIENDLY_ID_MAX_LEN] = {0};
 
 // EPD framebuffer
@@ -205,9 +207,15 @@ static TaskHandle_t calib_task_handle = nullptr;
 static volatile uint32_t s_last_btn_us = 0;
 
 static volatile bool s_calib_mode = false;       // waiting for 2nd press
+static volatile bool s_calib_running = false;    // actively running SCD40 forced recalibration
 static volatile bool s_calib_run_requested = false;
 static uint32_t s_last_click_us = 0;
 static uint8_t  s_click_count = 0;
+
+static inline bool is_calibration_active()
+{
+    return s_calib_mode || s_calib_running;
+}
 
 static const uint32_t CLICK_DEBOUNCE_US = 80 * 1000;      // 80ms
 static const uint32_t DOUBLECLICK_US    = 500 * 1000;     // 500ms window
@@ -316,6 +324,12 @@ static void hold_pins_low_before_sleep()
 
 void deep_sleep()
 {
+    if (is_calibration_active()) {
+        ESP_LOGI(TAG, "Calibration active — pausing deep sleep");
+        while (is_calibration_active()) {
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+    }
     // TURN ALL OFF. Before used to wait 2 secs still on but let's optimize for battery
     hold_pins_low_before_sleep();
     vTaskDelay(3000 / portTICK_PERIOD_MS);
@@ -1206,6 +1220,9 @@ void send_data_to_api()
     else
     {
         ESP_LOGE(TAG, "HTTP POST request failed: %s. Scheduling additional wake-up", esp_err_to_name(err));
+        printf("Callibrate NOW\n");
+        // Let 35 seconds pass so it's possible to callibrate 
+        //vTaskDelay(pdMS_TO_TICKS(35000)); //Does not work here
         schedule_rtc_wakeup_minutes(10);
         esp_http_client_cleanup(client);
         free(local_response_buffer);
@@ -1235,6 +1252,22 @@ void send_data_to_api()
         ESP_LOGI(TAG, "Device not onboarded (HTTP %d). Claim ID: %s, retry in %d min",
                  status_code, res_friendly_id, nvs_minutes_till_refresh);
         draw_claim_screen(res_friendly_id, nvs_minutes_till_refresh);
+
+        // Give the user/operator a window to enter SCD40 calibration before sleeping.
+        // If calibration is entered, stay awake until calibration completes/restarts.
+        ESP_LOGI(TAG, "Waiting %d seconds before deep sleep (double-click BOOT to calibrate)...",
+                 CLAIM_CALIB_WAIT_SECONDS);
+        for (int elapsed_ms = 0; elapsed_ms < CLAIM_CALIB_WAIT_SECONDS * 1000; elapsed_ms += 250) {
+            if (is_calibration_active()) {
+                ESP_LOGI(TAG, "Calibration active — pausing deep sleep");
+                while (is_calibration_active()) {
+                    vTaskDelay(pdMS_TO_TICKS(250));
+                }
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(250));
+        }
+
         schedule_rtc_wakeup_minutes(nvs_minutes_till_refresh);
     } else {
         sync_rtc_and_alarm(log_res);
@@ -1501,6 +1534,10 @@ static void event_handler_rmk(void* arg, esp_event_base_t event_base, int32_t ev
         /* Reset the disconnect counter whenever a connection is established */
         s_wifi_disconn_count = 0;
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (is_calibration_active()) {
+            ESP_LOGI(TAG, "Ignoring Wi-Fi disconnect while calibration is active");
+            return;
+        }
         /* Safe: all handlers registered via esp_event_handler_register() are called
          * sequentially from the single default-event-loop task. */
         static constexpr int kWifiFailSleepMin = 5;
@@ -1891,7 +1928,8 @@ static void calibration_task(void *arg)
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
 
-                s_calib_mode = false;
+                // Keep s_calib_mode true until esp_restart() so deep_sleep() cannot
+                // cut in while drawing the abort message.
                 status_led_off();
                 epaper->fillScreen(0xF);
                 epaper->setFont(ubuntu30);
@@ -1900,6 +1938,7 @@ static void calibration_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
                 // Reset click detection state
+                s_calib_mode = false;
                 s_click_count = 0;
                 s_last_click_us = 0;
                 continue;
@@ -1910,10 +1949,14 @@ static void calibration_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(20));
             }
 
+            // Mark running BEFORE clearing s_calib_mode so is_calibration_active()
+            // never momentarily drops to false while transitioning.
+            s_calib_running = true;
             s_calib_mode = false;
             status_led_cyan();
             scd40_run_forced_recalibration_ui(430);
             status_led_off();
+            s_calib_running = false;
             }
     }
 }
